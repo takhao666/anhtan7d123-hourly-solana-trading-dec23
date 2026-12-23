@@ -4,23 +4,35 @@
 // the weights move. Every 4 bars each token is scored on its 4h/10h/20h
 // log moves less a volatility charge; target weights lean against that
 // score (trim what just ran, feed what just dipped), capped under the
-// venue limit. A 2.5% no-trade band keeps fees and impact from eating
+// venue limit. A 2.2% no-trade band keeps fees and impact from eating
 // the tilt, sells settle a bar before the buys they fund, a 15%
 // drawdown halves the book for 10 bars (guardrail: 25%, >=8 trades),
 // and a late forced rotation covers the trade floor if the band kept
 // the book quiet. Deterministic: no clock, random, env or network.
+//
+// Risk refinements in this revision:
+//  - hourly log returns are winsorised before the volatility estimate,
+//    so one bad print cannot dominate a token's score for 20 bars;
+//  - downside (negative-return) volatility is charged extra, because
+//    dip-buying a token that is falling in steps is the main way a
+//    contrarian tilt bleeds against buy-and-hold;
+//  - volatility is floored and capped, keeping the charge meaningful
+//    for quiet tokens without exiling a token after one wild hour;
+//  - deferred buys expire after two bars instead of firing stale.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 const EXPOSURE = 0.99;
 const EVERY = 4;
-const TILT = 26;
+const TILT = 24;
 const VOL_CHARGE = 0.45;
-const BAND = 0.025;
+const DOWNSIDE_CHARGE = 0.35;
+const BAND = 0.022;
 const CAP_GAP = 0.005;
 const DD_TRIP = 0.15;
 const REST_BARS = 10;
 const SLIP_BPS = 1200;
+const PENDING_TTL_BARS = 2;
 
 const history = new Map<string, number[]>();
 let peak = 0;
@@ -29,29 +41,44 @@ let sent = 0;
 let started = false;
 let restUntil = -1;
 let pendingBuys: { symbol: string; usd: number }[] | null = null;
+let pendingSinceBar = -1;
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
 function score(symbol: string): number | null {
   const s = history.get(symbol);
   if (!s || s.length < 5) return null;
   const last = s[s.length - 1]!;
+  if (!Number.isFinite(last) || last <= 0) return null;
   const move = (n: number) => Math.log(last / (s.length > n ? s[s.length - 1 - n]! : s[0]!));
   const drift = 0.5 * move(4) + 0.3 * move(10) + 0.2 * move(20);
   const tail = s.slice(-21);
   const rets: number[] = [];
-  for (let i = 1; i < tail.length; i++) rets.push(Math.log(tail[i]! / tail[i - 1]!));
+  for (let i = 1; i < tail.length; i++) {
+    // Winsorise at +/-25% per hour: real Solana moves can exceed this,
+    // but beyond it the print says "chaos", not a precise risk number.
+    rets.push(clamp(Math.log(tail[i]! / tail[i - 1]!), -0.25, 0.25));
+  }
   let vol = 0.01;
+  let downside = 0;
   if (rets.length > 2) {
     const m = rets.reduce((a, r) => a + r, 0) / rets.length;
     vol = Math.sqrt(rets.reduce((a, r) => a + (r - m) ** 2, 0) / rets.length);
+    const down = rets.filter((r) => r < 0);
+    if (down.length > 1) {
+      downside = Math.sqrt(down.reduce((a, r) => a + r ** 2, 0) / down.length);
+    }
   }
-  return drift - VOL_CHARGE * vol;
+  vol = clamp(vol, 0.004, 0.06);
+  downside = clamp(downside, 0, 0.06);
+  return drift - VOL_CHARGE * vol - DOWNSIDE_CHARGE * downside;
 }
 
 function targets(state: BarsState, scores: Map<string, number>): Map<string, number> {
   const cap = state.hello.caps.max_weight_bps / 10000 - CAP_GAP;
   const pull = new Map<string, number>();
   for (const [sym, sc] of scores) {
-    pull.set(sym, Math.exp(-TILT * Math.max(-0.07, Math.min(0.07, sc))));
+    pull.set(sym, Math.exp(-TILT * clamp(sc, -0.07, 0.07)));
   }
   const out = new Map<string, number>();
   let open = [...pull.keys()];
@@ -76,7 +103,7 @@ await runBars({
       const raw = state.close(symbol);
       if (raw === null) continue;
       const px = Number(raw) / 10 ** price_scale;
-      if (!(px > 0)) continue;
+      if (!(px > 0) || !Number.isFinite(px)) continue;
       const s = history.get(symbol) ?? [];
       s.push(px);
       if (s.length > 200) s.shift();
@@ -88,7 +115,7 @@ await runBars({
     const scale = state.hello.capital.quote_scale;
     const usd = (u: bigint) => Number(u) / 10 ** scale;
     const equity = usd(state.equity);
-    if (bar < 0 || !(equity > 0)) return [];
+    if (bar < 0 || !(equity > 0) || !Number.isFinite(equity)) return [];
     peak = Math.max(peak, equity);
     const dd = peak > 0 ? 1 - equity / peak : 0;
     const maxOrders = state.hello.caps.max_orders_per_bar;
@@ -115,8 +142,13 @@ await runBars({
 
     if (dd > DD_TRIP && state.positions.size > 0 && bar >= restUntil) {
       for (const sym of state.positions.keys()) sell(sym, 0.5);
+      // Rebase the peak after a trip: the next halving must be earned
+      // by a fresh 15% fall from here, not re-triggered by the same
+      // drawdown the moment the rest period ends.
+      peak = equity;
       restUntil = bar + REST_BARS;
       pendingBuys = null;
+      pendingSinceBar = -1;
       return done(orders);
     }
 
@@ -136,8 +168,12 @@ await runBars({
         : new Map(priced.map((s) => [s, EXPOSURE / Math.max(1, priced.length)]));
       buys = [...w].map(([symbol, weight]) => ({ symbol, usd: weight * equity }));
     } else if (pendingBuys) {
-      buys = pendingBuys;
+      // Sells funded these buys last bar; if they somehow sat longer
+      // than the TTL the prices behind them are stale, so drop them
+      // and let the next scheduled rebalance re-decide from scratch.
+      if (bar - pendingSinceBar <= PENDING_TTL_BARS) buys = pendingBuys;
       pendingBuys = null;
+      pendingSinceBar = -1;
     } else if (bar >= restUntil && bar >= EVERY && bar % EVERY === 0) {
       const scores = collect();
       if (scores.size) {
@@ -149,21 +185,27 @@ await runBars({
           if (gap > BAND) buys.push({ symbol: sym, usd: gap * equity });
           else if (gap < -BAND && cur > 0) sell(sym, Math.min(0.95, -gap / cur));
         }
-        if (bar >= 48 && filled + sent < 8 && !buys.length && !orders.length) {
+        if (bar >= 44 && filled + sent < 8 && !buys.length && !orders.length) {
           const ranked = [...scores].sort((a, b) => a[1] - b[1]);
           const weak = ranked[0]?.[0];
           const strong = ranked[ranked.length - 1]?.[0];
           if (weak && strong && weak !== strong) {
-            buys = [{ symbol: weak, usd: 0.02 * equity }];
+            buys = [{ symbol: weak, usd: 0.018 * equity }];
             const sw = held(strong) / equity;
-            if (sw > 0.03) sell(strong, 0.02 / sw);
+            if (sw > 0.03) sell(strong, 0.018 / sw);
           }
         }
-        if (orders.length && buys.length) { pendingBuys = buys; buys = []; }
+        if (orders.length && buys.length) {
+          pendingBuys = buys;
+          pendingSinceBar = bar;
+          buys = [];
+        }
       }
     }
 
-    let cash = usd(state.cash) * 0.995;
+    // Keep a 0.6% cash buffer for fees/impact so the last buy in a
+    // batch is not sized against cash that settlement will shrink.
+    let cash = usd(state.cash) * 0.994;
     const capW = state.hello.caps.max_weight_bps / 10000 - CAP_GAP;
     const planned = buys.reduce((a, b) => a + Math.max(0, b.usd), 0);
     const shrink = planned > cash && planned > 0 ? cash / planned : 1;
