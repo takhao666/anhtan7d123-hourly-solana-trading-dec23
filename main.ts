@@ -172,6 +172,9 @@ await runBars({
       const room = capW * equity - held(b.symbol);
       const spend = Math.min(b.usd * shrink, cash, room);
       if (!(spend > 0)) continue;
+      // Dust guard: after the opening book, skip sub-0.4% top-ups whose
+      // fee + impact would cost more than the tilt they buy.
+      if (state.positions.size && spend < 0.004 * equity) continue;
       const units = BigInt(Math.floor(spend * 10 ** scale));
       if (units < minNotional) continue;
       orders.push({ side: 'buy', symbol: b.symbol, notional_quote_units: units, max_slippage_bps: SLIP_BPS });
